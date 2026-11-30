@@ -1,10 +1,17 @@
 import os
+import io
+import re
 import hashlib
 import random
 import requests
 import telebot
 from telebot import types
 from flask import Flask, request, abort
+from pptx import Presentation
+from pptx.util import Inches, Pt
+from pptx.dml.color import RGBColor
+from pptx.enum.shapes import MSO_SHAPE
+from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 
 TOKEN = os.environ["BOT_TOKEN"]  # Render'da Environment Variables ichiga qoʻyiladi
 SECRET = hashlib.sha256(TOKEN.encode()).hexdigest()[:32]  # webhook himoyasi
@@ -230,6 +237,155 @@ def format_top(topic, uid):
     return "\n".join(lines)
 
 
+# ---------- Taqdimot (.pptx) ----------
+BTN_TEST = "📝 Test topshirish"
+BTN_TOP = "🏆 Reyting"
+BTN_PRES = "🎞 Taqdimot"
+BTN_HELP = "ℹ️ Yordam"
+
+SEP = r"(?m)^\s*(?:-{3,}|[—–]+|_{3,}|={3,}|\*{3,})\s*$"  # slaydlar orasidagi ajratgich
+MAX_SLIDES = 20
+GREEN = RGBColor(0x1B, 0x5E, 0x20)
+LIGHT = RGBColor(0xE8, 0xF5, 0xE9)
+DARK = RGBColor(0x21, 0x21, 0x21)
+WHITE = RGBColor(0xFF, 0xFF, 0xFF)
+
+pres_wait = set()  # taqdimot matnini kutayotgan foydalanuvchilar
+
+
+def main_keyboard():
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
+    kb.add(types.KeyboardButton(BTN_TEST), types.KeyboardButton(BTN_TOP),
+           types.KeyboardButton(BTN_PRES), types.KeyboardButton(BTN_HELP))
+    return kb
+
+
+def parse_slides(text):
+    """Matnni [(sarlavha, [punktlar]), ...] ga ajratadi. 1-blok — titul sahifa."""
+    slides = []
+    for block in re.split(SEP, text.strip()):
+        lines = [l.strip() for l in block.strip().splitlines() if l.strip()]
+        if not lines:
+            continue
+        title = lines[0].lstrip("#").strip()
+        items = [re.sub(r"^[-•*–]\s+", "", l) for l in lines[1:]]
+        slides.append((title, items))
+    return slides[:MAX_SLIDES]
+
+
+def _text(slide, text, x, y, w, h, size, bold=False, color=DARK,
+          align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP):
+    box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+    tf = box.text_frame
+    tf.word_wrap = True
+    tf.vertical_anchor = anchor
+    for i, line in enumerate(text.split("\n")):
+        para = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+        para.alignment = align
+        para.space_after = Pt(10)
+        run = para.add_run()
+        run.text = line
+        run.font.size = Pt(size)
+        run.font.bold = bold
+        run.font.name = "Calibri"
+        run.font.color.rgb = color
+    return box
+
+
+def build_pptx(slides):
+    prs = Presentation()
+    prs.slide_width = Inches(13.333)
+    prs.slide_height = Inches(7.5)
+    blank = prs.slide_layouts[6]
+
+    # titul sahifa
+    title, items = slides[0]
+    s = prs.slides.add_slide(blank)
+    s.background.fill.solid()
+    s.background.fill.fore_color.rgb = GREEN
+    tsize = 48 if len(title) <= 40 else (36 if len(title) <= 70 else 28)
+    _text(s, title, 1, 2.2, 11.3, 2.0, tsize, True, WHITE, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+    if items:
+        _text(s, "\n".join(items), 1, 4.4, 11.3, 1.8, 24, False, LIGHT, PP_ALIGN.CENTER)
+
+    # qolgan slaydlar
+    for n, (title, items) in enumerate(slides[1:], start=2):
+        s = prs.slides.add_slide(blank)
+        if not items:  # faqat sarlavha — boʻlim slaydi
+            s.background.fill.solid()
+            s.background.fill.fore_color.rgb = LIGHT
+            _text(s, title, 1, 2.5, 11.3, 2.5, 40, True, GREEN, PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        else:
+            bar = s.shapes.add_shape(MSO_SHAPE.RECTANGLE, 0, 0, prs.slide_width, Inches(1.3))
+            bar.fill.solid()
+            bar.fill.fore_color.rgb = GREEN
+            bar.line.fill.background()
+            hsize = 34 if len(title) <= 45 else (28 if len(title) <= 70 else 22)
+            _text(s, title, 0.6, 0.15, 12.1, 1.0, hsize, True, WHITE, PP_ALIGN.LEFT, MSO_ANCHOR.MIDDLE)
+            total = sum(len(i) for i in items)
+            if len(items) > 12 or total > 1000:
+                size = 16
+            elif len(items) > 9 or total > 700:
+                size = 20
+            elif len(items) > 6 or total > 450:
+                size = 24
+            else:
+                size = 28
+            _text(s, "\n".join("•  " + i for i in items), 0.8, 1.7, 11.7, 5.2, size)
+        _text(s, str(n), 12.2, 6.85, 0.8, 0.4, 14, False, GREEN, PP_ALIGN.RIGHT)
+
+    buf = io.BytesIO()
+    prs.save(buf)
+    buf.seek(0)
+    return buf
+
+
+def make_presentation(chat_id, uid, text):
+    slides = parse_slides(text)
+    if len(slides) < 2:
+        bot.send_message(chat_id, "Kamida 2 ta blok kerak: titul sahifa va bitta slayd.\n"
+                                  "Bloklar orasiga --- qatorini qoʻying. Namuna uchun «🎞 Taqdimot» ni bosing.")
+        return
+    try:
+        bot.send_chat_action(chat_id, "upload_document")
+        buf = build_pptx(slides)
+        fname = re.sub(r"[^\w\-]+", "_", slides[0][0]).strip("_")[:40] or "taqdimot"
+        fname += ".pptx"
+        buf.name = fname
+        bot.send_document(chat_id, buf, visible_file_name=fname,
+                          caption=f"✅ Taqdimot tayyor: {len(slides)} ta slayd.")
+        pres_wait.discard(uid)
+    except Exception as e:
+        print("Taqdimot xatosi:", e)
+        bot.send_message(chat_id, "Taqdimot yaratishda xatolik boʻldi. Matnni tekshirib, qayta yuboring.")
+
+
+PRES_HELP = (
+    "🎞 Taqdimot tayyorlash\n\n"
+    "Slaydlar matnini BITTA xabarda yuboring:\n"
+    "• Slaydlar orasiga --- (uchta chiziq) qatorini qoʻying.\n"
+    "• Birinchi blok — titul sahifa (1-qator sarlavha, qolgani muallif).\n"
+    "• Keyingi bloklarda 1-qator — slayd sarlavhasi, qolgan qatorlar — punktlar.\n"
+    f"• Eng koʻpi bilan {MAX_SLIDES} ta slayd.\n\n"
+    "Pastdagi namunani nusxalab, oʻzgartirib yuboring. Bekor qilish: /bekor"
+)
+PRES_EXAMPLE = (
+    "Fermentatsiya asoslari\n"
+    "Talaba: Ismingiz\n"
+    "---\n"
+    "Fermentatsiya nima?\n"
+    "- Mikroorganizmlar yordamida moddalar hosil qilish\n"
+    "- Aerob va anaerob turlari bor\n"
+    "---\n"
+    "Harorat va pH\n"
+    "- Optimal harorat oʻsishni tezlashtiradi\n"
+    "- Juda yuqori harorat fermentlarni buzadi\n"
+    "---\n"
+    "Xulosa\n"
+    "- Omillarni nazorat qilish unumdorlikni oshiradi"
+)
+
+
 users = {}  # user_id -> {"topic","order","pos","score","perm"}
 
 
@@ -311,7 +467,14 @@ def start_quiz(chat_id, uid, topic, name=None):
 
 @bot.message_handler(commands=["start", "test", "menu"])
 def cmd_start(m):
-    bot.send_message(m.chat.id, "Assalomu alaykum! 👋\n\nBu bot test oladi. Quyidan mavzuni tanlang.")
+    bot.send_message(
+        m.chat.id,
+        "Assalomu alaykum! 👋\n\nPastdagi tugmalardan foydalaning:\n"
+        "📝 Test — savollarga javob berish\n"
+        "🏆 Reyting — eng yaxshi natijalar\n"
+        "🎞 Taqdimot — matndan .pptx fayl tayyorlash",
+        reply_markup=main_keyboard(),
+    )
     show_menu(m.chat.id)
 
 
@@ -382,6 +545,43 @@ def on_button(c):
     )
     st["pos"] += 1
     send_question(chat_id, uid)
+
+
+@bot.message_handler(commands=["taqdimot"])
+def cmd_pres(m):
+    pres_wait.add(m.from_user.id)
+    bot.send_message(m.chat.id, PRES_HELP)
+    bot.send_message(m.chat.id, PRES_EXAMPLE)
+
+
+@bot.message_handler(commands=["bekor"])
+def cmd_cancel(m):
+    pres_wait.discard(m.from_user.id)
+    bot.send_message(m.chat.id, "Bekor qilindi.", reply_markup=main_keyboard())
+
+
+@bot.message_handler(content_types=["text"])
+def on_text(m):  # eng oxirida roʻyxatdan oʻtadi: buyruqlar yuqorida ishlaydi
+    text = (m.text or "").strip()
+    uid, chat_id = m.from_user.id, m.chat.id
+    if text == BTN_TEST:
+        show_menu(chat_id)
+    elif text == BTN_TOP:
+        cmd_top(m)
+    elif text == BTN_PRES:
+        cmd_pres(m)
+    elif text == BTN_HELP:
+        bot.send_message(
+            chat_id,
+            "ℹ️ Yordam\n\n📝 Test — mavzu tanlab, savollarga javob bering.\n"
+            "🏆 Reyting — eng yaxshi 10 talik.\n🎞 Taqdimot — matndan .pptx fayl.\n\n"
+            "/start — bosh menyu, /bekor — bekor qilish",
+        )
+    elif uid in pres_wait or re.search(SEP, text):
+        make_presentation(chat_id, uid, text)
+    else:
+        bot.send_message(chat_id, "Pastdagi tugmalardan birini tanlang yoki /start ni bosing.",
+                         reply_markup=main_keyboard())
 
 
 # ---------- Webhook (Render) ----------
