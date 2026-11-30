@@ -1,6 +1,7 @@
 import os
 import hashlib
 import random
+import requests
 import telebot
 from telebot import types
 from flask import Flask, request, abort
@@ -134,6 +135,101 @@ TOPICS = {
     },
 }
 
+# ---------- Reyting (Upstash Redis) ----------
+UP_URL = os.environ.get("UPSTASH_REDIS_REST_URL")
+UP_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN")
+_mem_names = {}
+_mem_lb = {}  # zaxira: Upstash ulanmagan boʻlsa (bot qayta ishga tushsa, oʻchadi)
+
+
+def _redis(commands):
+    r = requests.post(
+        UP_URL.rstrip("/") + "/pipeline",
+        headers={"Authorization": "Bearer " + UP_TOKEN},
+        json=commands,
+        timeout=8,
+    )
+    r.raise_for_status()
+    return [x.get("result") for x in r.json()]
+
+
+def lb_submit(topic, uid, score, name=None):
+    """Natijani saqlaydi (eng yaxshisi qoladi) va (oʻrin, jami, eng yaxshi natija) qaytaradi."""
+    key = f"lb:{topic}"
+    member = str(uid)
+    name = (name or "Nomaʼlum")[:20]  # faqat ism (familiya va username saqlanmaydi)
+    try:
+        if UP_URL and UP_TOKEN:
+            res = _redis([["ZADD", key, "GT", score, member], ["ZSCORE", key, member], ["ZCARD", key],
+                          ["HSET", "names", member, name]])
+            best, total = int(float(res[1])), int(res[2])
+            higher = int(_redis([["ZCOUNT", key, f"({best}", "+inf"]])[0])
+            return higher + 1, total, best
+        _mem_names[member] = name
+        board = _mem_lb.setdefault(topic, {})
+        board[member] = max(board.get(member, 0), score)
+        best = board[member]
+        higher = sum(1 for v in board.values() if v > best)
+        return higher + 1, len(board), best
+    except Exception as e:
+        print("Reyting xatosi:", e)
+        return None
+
+
+def lb_top(topic, uid, n=10):
+    """Eng yaxshi n ta ishtirokchi: (qatorlar, jami, meniki). Qator: (oʻrin, ism, ball, menmi)."""
+    key = f"lb:{topic}"
+    me = str(uid)
+    try:
+        if UP_URL and UP_TOKEN:
+            flat, total, my_score = _redis([["ZREVRANGE", key, 0, n - 1, "WITHSCORES"],
+                                            ["ZCARD", key], ["ZSCORE", key, me]])
+            members = flat[0::2]
+            scores = [int(float(x)) for x in flat[1::2]]
+            names = _redis([["HMGET", "names"] + members])[0] if members else []
+            total = int(total)
+            my = None
+            if my_score is not None:
+                my_score = int(float(my_score))
+                my = (int(_redis([["ZCOUNT", key, f"({my_score}", "+inf"]])[0]) + 1, my_score)
+        else:
+            board = _mem_lb.get(topic, {})
+            items = sorted(board.items(), key=lambda kv: -kv[1])[:n]
+            members = [k for k, _ in items]
+            scores = [v for _, v in items]
+            names = [_mem_names.get(k) for k in members]
+            total = len(board)
+            my = None
+            if me in board:
+                my = (sum(1 for v in board.values() if v > board[me]) + 1, board[me])
+        rows = []
+        for i, (m, sc) in enumerate(zip(members, scores)):
+            rank = scores.index(sc) + 1  # teng ballar bir xil oʻrin oladi
+            rows.append((rank, names[i] or "Nomaʼlum", sc, m == me))
+        return rows, total, my
+    except Exception as e:
+        print("Reyting xatosi:", e)
+        return None
+
+
+def format_top(topic, uid):
+    t = TOPICS[topic]
+    data = lb_top(topic, uid)
+    if data is None:
+        return "Reyting hozircha mavjud emas. Keyinroq urinib koʻring."
+    rows, total, my = data
+    if not rows:
+        return f"«{t['title']}» boʻyicha hali hech kim testni tugatmagan."
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = [f"🏆 {t['title']}: eng yaxshi {len(rows)} ta", ""]
+    for rank, name, sc, is_me in rows:
+        lines.append(f"{medals.get(rank, str(rank) + '.')} {name} — {sc}/{t['n']}" + ("  👈 siz" if is_me else ""))
+    if my and not any(r[3] for r in rows):
+        lines += ["…", f"{my[0]}. Siz — {my[1]}/{t['n']}"]
+    lines += ["", f"Jami ishtirokchi: {total}"]
+    return "\n".join(lines)
+
+
 users = {}  # user_id -> {"topic","order","pos","score","perm"}
 
 
@@ -185,21 +281,30 @@ def finish(chat_id, uid):
         baho = "Qoniqarsiz (2)"
     markup = types.InlineKeyboardMarkup(row_width=1)
     markup.add(
+        types.InlineKeyboardButton("🏆 Reyting jadvali", callback_data=f"top:{st['topic']}"),
         types.InlineKeyboardButton("🔁 Qayta boshlash", callback_data=f"t:{st['topic']}"),
         types.InlineKeyboardButton("📚 Mavzu tanlash", callback_data="menu"),
     )
+    extra = ""
+    rank = lb_submit(st["topic"], uid, st["score"], st.get("name"))
+    if rank:
+        r, n_users, best = rank
+        extra = (
+            f"\n\n🏆 Reyting: {r}-oʻrin ({n_users} ishtirokchi ichida)"
+            f"\nEng yaxshi natijangiz: {best}/{total}"
+        )
     bot.send_message(
         chat_id,
-        f"Test yakunlandi!\n\nMavzu: {TOPICS[st['topic']]['title']}\nNatija: {st['score']}/{total} ({pct}%)\nBaho: {baho}",
+        f"Test yakunlandi!\n\nMavzu: {TOPICS[st['topic']]['title']}\nNatija: {st['score']}/{total} ({pct}%)\nBaho: {baho}{extra}",
         reply_markup=markup,
     )
 
 
-def start_quiz(chat_id, uid, topic):
+def start_quiz(chat_id, uid, topic, name=None):
     t = TOPICS[topic]
     order = list(range(len(t["q"])))
     random.shuffle(order)
-    users[uid] = {"topic": topic, "order": order[:t["n"]], "pos": 0, "score": 0, "perm": {}}
+    users[uid] = {"topic": topic, "order": order[:t["n"]], "pos": 0, "score": 0, "perm": {}, "name": name}
     bot.send_message(chat_id, f"«{t['full']}» mavzusi boʻyicha test boshlandi.\nHar bir savolga A, B, C yoki D tugmasini bosing.")
     send_question(chat_id, uid)
 
@@ -208,6 +313,14 @@ def start_quiz(chat_id, uid, topic):
 def cmd_start(m):
     bot.send_message(m.chat.id, "Assalomu alaykum! 👋\n\nBu bot test oladi. Quyidan mavzuni tanlang.")
     show_menu(m.chat.id)
+
+
+@bot.message_handler(commands=["top"])
+def cmd_top(m):
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    for key, t in TOPICS.items():
+        markup.add(types.InlineKeyboardButton(f"🏆 {t['title']}", callback_data=f"top:{key}"))
+    bot.send_message(m.chat.id, "Qaysi mavzu reytingini koʻrasiz?", reply_markup=markup)
 
 
 @bot.callback_query_handler(func=lambda c: True)
@@ -220,11 +333,18 @@ def on_button(c):
         show_menu(chat_id)
         return
 
+    if c.data.startswith("top:"):
+        bot.answer_callback_query(c.id)
+        topic = c.data.split(":")[1]
+        if topic in TOPICS:
+            bot.send_message(chat_id, format_top(topic, uid))
+        return
+
     if c.data.startswith("t:"):
         bot.answer_callback_query(c.id)
         topic = c.data.split(":")[1]
         if topic in TOPICS:
-            start_quiz(chat_id, uid, topic)
+            start_quiz(chat_id, uid, topic, c.from_user.first_name)
         return
 
     if not c.data.startswith("a:"):
