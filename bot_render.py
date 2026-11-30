@@ -1,6 +1,9 @@
 import os
 import io
 import re
+import json
+import datetime
+import threading
 import hashlib
 import random
 import requests
@@ -386,6 +389,152 @@ PRES_EXAMPLE = (
 )
 
 
+# ---------- AI taqdimot (Gemini) ----------
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY")
+# Model nomlari tez-tez yangilanadi: GEMINI_MODEL berilsa, birinchi shu sinaladi
+GEMINI_MODELS = [m for m in [os.environ.get("GEMINI_MODEL"), "gemini-flash-latest",
+                             "gemini-3.5-flash", "gemini-2.5-flash"] if m]
+AI_USER_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "3"))      # bitta foydalanuvchiga kuniga
+AI_GLOBAL_LIMIT = int(os.environ.get("AI_GLOBAL_LIMIT", "150"))  # hamma uchun kuniga
+
+ai_wait = set()
+_good_model = None
+_mem_ai = {}
+
+
+class GeminiBusy(Exception):
+    pass
+
+
+def ai_allowed(uid):
+    """Kunlik limitni tekshiradi. (ruxsat, sabab) qaytaradi."""
+    day = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+    ukey, gkey = f"ai:u:{day}:{uid}", f"ai:g:{day}"
+    try:
+        if UP_URL and UP_TOKEN:
+            u = int(_redis([["INCR", ukey], ["EXPIRE", ukey, 172800]])[0])
+            if u > AI_USER_LIMIT:
+                return False, "user"
+            g = int(_redis([["INCR", gkey], ["EXPIRE", gkey, 172800]])[0])
+            return (g <= AI_GLOBAL_LIMIT), ("global" if g > AI_GLOBAL_LIMIT else None)
+        _mem_ai[ukey] = _mem_ai.get(ukey, 0) + 1
+        if _mem_ai[ukey] > AI_USER_LIMIT:
+            return False, "user"
+        _mem_ai[gkey] = _mem_ai.get(gkey, 0) + 1
+        return (_mem_ai[gkey] <= AI_GLOBAL_LIMIT), ("global" if _mem_ai[gkey] > AI_GLOBAL_LIMIT else None)
+    except Exception as e:
+        print("Limit xatosi:", e)
+        return True, None
+
+
+def build_prompt(topic, n):
+    return (
+        f'Sen taqdimot matnini yozuvchi yordamchisan. Mavzu: "{topic}".\n'
+        "Til: oʻzbek tili, lotin yozuvi.\n"
+        f"{n} ta mazmunli slayd yoz (titul sahifani hisobga olma). Oxirgi slayd — xulosa.\n"
+        "Har slaydda 3–5 ta qisqa punkt boʻlsin (har biri bitta jumla, 15 soʻzdan oshmasin).\n"
+        "Faqat aniq va ishonchli maʼlumot yoz. Bilmagan raqam yoki faktni oʻylab topma.\n"
+        "Javobni FAQAT shu JSON shaklida ber, boshqa matn yozma:\n"
+        '{"title": "...", "slides": [{"title": "...", "bullets": ["...", "..."]}]}'
+    )
+
+
+def gemini_text(prompt):
+    """Gemini'dan matn oladi. Model topilmasa, keyingisini sinaydi."""
+    global _good_model
+    order = ([_good_model] if _good_model else []) + [m for m in GEMINI_MODELS if m != _good_model]
+    last = None
+    for model in order:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        r = requests.post(
+            url,
+            headers={"x-goog-api-key": GEMINI_KEY, "Content-Type": "application/json"},
+            json={"contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6}},
+            timeout=75,
+        )
+        if r.status_code == 404:  # bunday model yoʻq
+            last = f"{model}: 404"
+            if model == _good_model:
+                _good_model = None
+            continue
+        if r.status_code in (429, 503):
+            raise GeminiBusy(f"{model}: {r.status_code}")
+        r.raise_for_status()
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        _good_model = model
+        return "".join(p.get("text", "") for p in parts)
+    raise RuntimeError("Mos Gemini modeli topilmadi: " + str(last))
+
+
+def slides_from_json(raw, name=None):
+    raw = raw.strip()
+    start, end = raw.find("{"), raw.rfind("}")
+    data = json.loads(raw[start:end + 1])
+    title = str(data.get("title") or "Taqdimot").strip()[:100]
+    slides = [(title, [f"Tayyorladi: {name}"] if name else [])]
+    for sl in data.get("slides", [])[:MAX_SLIDES - 1]:
+        t = str(sl.get("title", "")).strip()[:100]
+        bullets = [str(b).strip()[:220] for b in sl.get("bullets", []) if str(b).strip()][:10]
+        if t:
+            slides.append((t, bullets))
+    if len(slides) < 2:
+        raise ValueError("Boʻsh javob")
+    return slides
+
+
+def parse_request(text):
+    """'Fermentatsiya, 8 slayd' -> ('Fermentatsiya', 8)"""
+    text = " ".join(text.split())
+    n = 8
+    m = re.search(r"(\d{1,2})\s*(?:ta\s*)?sl[ae]?[yi]?d\w*", text, re.I)
+    if m:
+        n = int(m.group(1))
+        text = (text[:m.start()] + " " + text[m.end():])
+    topic = text.strip(" ,.;:-")[:120]
+    return topic, max(4, min(12, n))
+
+
+def run_ai(chat_id, uid, topic, n, name):
+    try:
+        bot.send_chat_action(chat_id, "typing")
+        slides = slides_from_json(gemini_text(build_prompt(topic, n)), name)
+        bot.send_chat_action(chat_id, "upload_document")
+        buf = build_pptx(slides)
+        fname = (re.sub(r"[^\w\-]+", "_", slides[0][0]).strip("_")[:40] or "taqdimot") + ".pptx"
+        buf.name = fname
+        bot.send_document(
+            chat_id, buf, visible_file_name=fname,
+            caption=f"✅ {len(slides)} ta slayd tayyor.\n⚠️ AI xato qilishi mumkin: maʼlumotlarni tekshirib chiqing.",
+        )
+    except GeminiBusy as e:
+        print("Gemini band:", e)
+        bot.send_message(chat_id, "AI hozir band yoki limit tugadi. Birozdan soʻng qayta urinib koʻring.")
+    except Exception as e:
+        print("AI xatosi:", repr(e))
+        bot.send_message(chat_id, "Taqdimot tayyorlashda xatolik boʻldi. Mavzuni boshqacha yozib, qayta urinib koʻring.")
+
+
+def start_ai(m, text):
+    uid, chat_id = m.from_user.id, m.chat.id
+    topic, n = parse_request(text)
+    if len(topic) < 3:
+        bot.send_message(chat_id, "Mavzuni aniqroq yozing. Masalan: Fermentatsiya omillari, 8 slayd")
+        return
+    ai_wait.discard(uid)
+    ok, why = ai_allowed(uid)
+    if not ok:
+        bot.send_message(
+            chat_id,
+            f"Bugungi limit tugadi: bitta foydalanuvchiga kuniga {AI_USER_LIMIT} ta taqdimot. Ertaga qayta urinib koʻring."
+            if why == "user" else
+            "Bugun AI uchun umumiy limit tugadi. Ertaga urinib koʻring yoki «✍️ Oʻz matnim bilan» usulidan foydalaning.",
+        )
+        return
+    bot.send_message(chat_id, f"⏳ «{topic}» mavzusida {n} ta slayd tayyorlanmoqda... (10–30 soniya)")
+    threading.Thread(target=run_ai, args=(chat_id, uid, topic, n, m.from_user.first_name), daemon=True).start()
+
+
 users = {}  # user_id -> {"topic","order","pos","score","perm"}
 
 
@@ -496,6 +645,21 @@ def on_button(c):
         show_menu(chat_id)
         return
 
+    if c.data == "pres:text":
+        bot.answer_callback_query(c.id)
+        show_manual_help(chat_id, uid)
+        return
+
+    if c.data == "pres:ai":
+        bot.answer_callback_query(c.id)
+        ai_wait.add(uid)
+        bot.send_message(
+            chat_id,
+            "🤖 Mavzu va slaydlar sonini yozing.\n\nMasalan:\nFermentatsiya omillari, 8 slayd\n\n"
+            f"Slaydlar soni 4–12 oraligʻida (yozmasangiz, 8 ta). Kuniga {AI_USER_LIMIT} ta taqdimot. Bekor qilish: /bekor",
+        )
+        return
+
     if c.data.startswith("top:"):
         bot.answer_callback_query(c.id)
         topic = c.data.split(":")[1]
@@ -547,16 +711,29 @@ def on_button(c):
     send_question(chat_id, uid)
 
 
+def show_manual_help(chat_id, uid):
+    pres_wait.add(uid)
+    bot.send_message(chat_id, PRES_HELP)
+    bot.send_message(chat_id, PRES_EXAMPLE)
+
+
 @bot.message_handler(commands=["taqdimot"])
 def cmd_pres(m):
-    pres_wait.add(m.from_user.id)
-    bot.send_message(m.chat.id, PRES_HELP)
-    bot.send_message(m.chat.id, PRES_EXAMPLE)
+    if not GEMINI_KEY:
+        show_manual_help(m.chat.id, m.from_user.id)
+        return
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup.add(
+        types.InlineKeyboardButton("🤖 Mavzudan avtomatik (AI)", callback_data="pres:ai"),
+        types.InlineKeyboardButton("✍️ Oʻz matnim bilan", callback_data="pres:text"),
+    )
+    bot.send_message(m.chat.id, "Taqdimotni qanday tayyorlaymiz?", reply_markup=markup)
 
 
 @bot.message_handler(commands=["bekor"])
 def cmd_cancel(m):
     pres_wait.discard(m.from_user.id)
+    ai_wait.discard(m.from_user.id)
     bot.send_message(m.chat.id, "Bekor qilindi.", reply_markup=main_keyboard())
 
 
@@ -577,6 +754,8 @@ def on_text(m):  # eng oxirida roʻyxatdan oʻtadi: buyruqlar yuqorida ishlaydi
             "🏆 Reyting — eng yaxshi 10 talik.\n🎞 Taqdimot — matndan .pptx fayl.\n\n"
             "/start — bosh menyu, /bekor — bekor qilish",
         )
+    elif uid in ai_wait:
+        start_ai(m, text)
     elif uid in pres_wait or re.search(SEP, text):
         make_presentation(chat_id, uid, text)
     else:
