@@ -5,3 +5,4 @@ requests
 python-pptx
 python-docx
 pypdf
+yt-dlp

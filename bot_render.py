@@ -1,5 +1,7 @@
 import os
 import io
+import tempfile
+import shutil
 import re
 import time
 import json
@@ -11,6 +13,7 @@ import requests
 import telebot
 from telebot import types
 from flask import Flask, request, abort
+from urllib.parse import urlparse
 import docx
 from docx.shared import Pt as DPt, Cm
 from docx.enum.text import WD_ALIGN_PARAGRAPH as DA, WD_BREAK
@@ -31,6 +34,7 @@ BTN_PRES = "🎞 Taqdimot"
 BTN_REF = "📄 Referat"
 BTN_MUST = "📝 Mustaqil taʼlim"
 BTN_ART = "🔬 Ilmiy maqola"
+BTN_DL = "📥 Video yuklash"
 BTN_HELP = "ℹ️ Yordam"
 
 SEP = r"(?m)^\s*(?:-{3,}|[—–]+|_{3,}|={3,}|\*{3,})\s*$"  # slaydlar orasidagi ajratgich
@@ -46,7 +50,7 @@ pres_wait = set()  # taqdimot matnini kutayotgan foydalanuvchilar
 def main_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     kb.add(types.KeyboardButton(BTN_PRES), types.KeyboardButton(BTN_REF),
-           types.KeyboardButton(BTN_MUST), types.KeyboardButton(BTN_ART), types.KeyboardButton(BTN_HELP))
+           types.KeyboardButton(BTN_MUST), types.KeyboardButton(BTN_ART), types.KeyboardButton(BTN_DL), types.KeyboardButton(BTN_HELP))
     return kb
 
 
@@ -1398,6 +1402,111 @@ def on_document(m):
     bot.send_message(chat_id, f"✅ {len(st['sources'])}-manba qabul qilindi: {name} (~{len(text) // 1000} ming belgi). Yana yuboring yoki /tayyor.")
 
 
+# ---------- Video yuklash (YouTube / Instagram havolasidan) ----------
+DL_MAX_BYTES = 49 * 1024 * 1024  # Telegram botlar 50 MB gacha fayl yubora oladi
+DL_MAX_SEC = 20 * 60             # eng uzun video — 20 daqiqa
+DL_FORMATS = [                   # ffmpeg talab qilmaydigan (bitta faylli) formatlar, sifatdan pastga qarab
+    "best[height<=720][ext=mp4]/best[ext=mp4]/best",
+    "best[height<=480]/best[height<=480][ext=mp4]",
+    "best[height<=360]/worst",
+]
+DL_HOSTS = ("youtube.com", "youtu.be", "instagram.com", "instagr.am")
+YT_COOKIES = os.environ.get("YT_COOKIES", "")  # ixtiyoriy: Netscape cookies.txt mazmuni
+dl_slots = threading.BoundedSemaphore(2)      # bir vaqtda 2 tadan ortiq yuklash yoʻq (xotirani asraymiz)
+LINK_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+
+
+def find_video_link(text):
+    for u in LINK_RE.findall(text or ""):
+        u = u.rstrip(".,;:!?)»")
+        host = (urlparse(u).hostname or "").lower()
+        if any(host == d or host.endswith("." + d) for d in DL_HOSTS):
+            return u
+    return None
+
+
+def dl_error_text(e):
+    t = str(e).lower()
+    if "confirm you" in t or ("sign in" in t and "bot" in t):
+        return ("YouTube bu serverdan kelgan soʻrovni bloklayapti (bot deb hisoblayapti). "
+                "Birozdan soʻng qayta urinib koʻring yoki boshqa havola yuboring.")
+    if "login" in t or "log in" in t or "empty media" in t or "rate-limit" in t or "cookies" in t:
+        return ("Bu video koʻrish uchun tizimga kirishni talab qilyapti (Instagram koʻpincha shunday). "
+                "Ochiq (public) videoning havolasini yuboring.")
+    if "private" in t:
+        return "Bu video yopiq (private), yuklab boʻlmaydi."
+    if "no video formats" in t or "there is no video" in t or "no video could be found" in t:
+        return "Bu havolada video topilmadi (rasm yoki matnli post boʻlishi mumkin)."
+    if "unavailable" in t or "not available" in t or "removed" in t:
+        return "Video mavjud emas, oʻchirilgan yoki hududingizda cheklangan."
+    return "Videoni yuklab boʻlmadi. Havolani tekshirib, birozdan soʻng qayta urinib koʻring."
+
+
+def run_download(chat_id, url):
+    if not dl_slots.acquire(blocking=False):
+        bot.send_message(chat_id, "Hozir bir nechta video yuklanmoqda. Bir daqiqadan soʻng havolani qayta yuboring.")
+        return
+    tmp = tempfile.mkdtemp(prefix="dl_")
+    msg = None
+    try:
+        msg = bot.send_message(chat_id, "⏳ Video yuklanmoqda...")
+        import yt_dlp
+        base = {"quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True,
+                "socket_timeout": 30, "retries": 2, "outtmpl": os.path.join(tmp, "%(id)s.%(ext)s")}
+        if YT_COOKIES:
+            cpath = os.path.join(tmp, "cookies.txt")
+            with open(cpath, "w", encoding="utf-8") as fh:
+                fh.write(YT_COOKIES)
+            base["cookiefile"] = cpath
+        with yt_dlp.YoutubeDL(dict(base, skip_download=True)) as ydl:
+            info = ydl.extract_info(url, download=False) or {}
+        if info.get("is_live"):
+            raise ValueError("Jonli efirni yuklab boʻlmaydi.")
+        dur = info.get("duration") or 0
+        if dur and dur > DL_MAX_SEC:
+            raise ValueError(f"Video juda uzun ({dur // 60} daqiqa). {DL_MAX_SEC // 60} daqiqagacha videolar yuklanadi.")
+        files = []
+        for fmt in DL_FORMATS:
+            for f in os.listdir(tmp):
+                if f != "cookies.txt":
+                    os.remove(os.path.join(tmp, f))
+            with yt_dlp.YoutubeDL(dict(base, format=fmt, max_filesize=DL_MAX_BYTES)) as ydl:
+                ydl.download([url])
+            files = [os.path.join(tmp, f) for f in sorted(os.listdir(tmp))
+                     if f != "cookies.txt" and not f.endswith((".part", ".ytdl"))]
+            files = [f for f in files if os.path.getsize(f) <= DL_MAX_BYTES]
+            if files:
+                break
+        if not files:
+            raise ValueError("Video juda katta: Telegram bot 50 MB gacha fayl yubora oladi. Qisqaroq video yuboring.")
+        bot.send_chat_action(chat_id, "upload_video")
+        cap = "🎬 " + (info.get("title") or "Video")[:180]
+        for i, f in enumerate(files[:5]):
+            with open(f, "rb") as fh:
+                try:
+                    bot.send_video(chat_id, fh, caption=cap if i == 0 else None, supports_streaming=True, timeout=180)
+                except Exception as e:
+                    print("send_video xatosi, hujjat sifatida yuboriladi:", repr(e))
+                    fh.seek(0)
+                    bot.send_document(chat_id, fh, caption=cap if i == 0 else None, timeout=180)
+        try:
+            bot.delete_message(chat_id, msg.message_id)
+        except Exception:
+            pass
+    except ValueError as e:
+        bot.send_message(chat_id, str(e))
+    except Exception as e:
+        print("Video yuklash xatosi:", repr(e)[:500])
+        bot.send_message(chat_id, dl_error_text(e))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        dl_slots.release()
+
+
+def start_download(chat_id, url):
+    threading.Thread(target=run_download, args=(chat_id, url), daemon=True).start()
+
+
 @bot.message_handler(commands=["start", "menu"])
 def cmd_start(m):
     clear_waits(m.from_user.id)
@@ -1407,7 +1516,8 @@ def cmd_start(m):
         "🎞 Taqdimot — mavzudan yoki matndan .pptx fayl\n"
         "📄 Referat — mavzudan AI yozgan Word fayl\n"
         "📝 Mustaqil taʼlim — mavzudan AI yozgan Word fayl\n"
-        "🔬 Ilmiy maqola — manbalar (internetdan yoki sizdan) asosida sharh maqola",
+        "🔬 Ilmiy maqola — manbalar (internetdan yoki sizdan) asosida sharh maqola\n"
+        "📥 Video yuklash — YouTube/Instagram havolasini yuboring",
         reply_markup=main_keyboard(),
     )
 
@@ -1529,6 +1639,10 @@ def on_text(m):  # eng oxirida roʻyxatdan oʻtadi: buyruqlar yuqorida ishlaydi
         start_doc(chat_id, uid, "must")
     elif text == BTN_ART:
         start_art(chat_id, uid)
+    elif text == BTN_DL:
+        clear_waits(uid)
+        bot.send_message(chat_id, "📥 YouTube yoki Instagram videosining havolasini yuboring — bot videoni yuklab beradi.\n\n"
+                                  "Eʼtibor: video 20 daqiqagacha va 50 MB dan oshmasligi kerak, Instagramda faqat ochiq (public) videolar.")
     elif text == BTN_HELP:
         clear_waits(uid)
         bot.send_message(
@@ -1547,6 +1661,8 @@ def on_text(m):  # eng oxirida roʻyxatdan oʻtadi: buyruqlar yuqorida ishlaydi
         start_ai(m, text)
     elif uid in pres_wait or re.search(SEP, text):
         make_presentation(chat_id, uid, text)
+    elif find_video_link(text):
+        start_download(chat_id, find_video_link(text))
     else:
         bot.send_message(chat_id, "Pastdagi tugmalardan birini tanlang yoki /start ni bosing.",
                          reply_markup=main_keyboard())
