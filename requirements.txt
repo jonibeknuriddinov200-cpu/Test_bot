@@ -1,0 +1,6 @@
+pyTelegramBotAPI
+flask
+gunicorn
+requests
+python-pptx
+python-docx
