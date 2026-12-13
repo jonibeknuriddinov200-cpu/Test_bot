@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Shashka</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+:root{
+  --bg:#262421; --panel:#33302c; --text:#eeeeee; --muted:#a8a29a; --accent:#7fa650;
+  --light:#f0d9b5; --dark:#b58863;
+  --bs:min(calc(100vw - 16px), calc(100vh - 280px), 560px);
+  --bs:min(calc(100vw - 16px), calc(100dvh - 280px), 560px);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+html,body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI",Roboto,Arial,sans-serif;height:100%}
+.app{max-width:600px;margin:0 auto;padding:8px;display:flex;flex-direction:column;align-items:center;gap:6px}
+.player{width:var(--bs);min-width:260px;display:flex;align-items:center;gap:8px;min-height:34px}
+.avatar{width:30px;height:30px;border-radius:6px;background:var(--panel);display:flex;align-items:center;justify-content:center;font-size:18px}
+.pinfo{display:flex;flex-direction:column;line-height:1.2}
+.pinfo b{font-size:14px}
+.cap{font-size:12px;color:var(--muted);min-height:16px}
+.board{width:var(--bs);min-width:260px;height:var(--bs);min-height:260px;display:grid;grid-template-columns:repeat(8,1fr);grid-template-rows:repeat(8,1fr);
+  border:4px solid #4a3828;border-radius:4px;box-shadow:0 6px 24px rgba(0,0,0,.55);touch-action:manipulation}
+.sq{position:relative;display:flex;align-items:center;justify-content:center;cursor:pointer}
+.sq.l{background:var(--light)} .sq.d{background:var(--dark)}
+.sq.last::before{content:"";position:absolute;inset:0;background:rgba(255,235,59,.40)}
+.sq.sel::before{content:"";position:absolute;inset:0;background:rgba(80,200,90,.55)}
+.sq.path::before{content:"";position:absolute;inset:0;background:rgba(80,200,90,.35)}
+.sq .dot{position:absolute;width:28%;height:28%;border-radius:50%;background:rgba(20,85,30,.55);pointer-events:none}
+.sq .co,.sq .ro{position:absolute;font-size:calc(var(--bs)/8*0.17);font-weight:700;pointer-events:none;line-height:1;z-index:1}
+.sq.l .co,.sq.l .ro{color:var(--dark)} .sq.d .co,.sq.d .ro{color:var(--light)}
+.sq .co{right:3%;bottom:2%} .sq .ro{left:4%;top:3%}
+.pc{position:relative;z-index:2;width:78%;height:78%;border-radius:50%;pointer-events:none;display:flex;align-items:center;justify-content:center;
+  box-shadow:0 3px 5px rgba(0,0,0,.55),inset 0 -3px 5px rgba(0,0,0,.25)}
+.pc::after{content:"";position:absolute;inset:14%;border-radius:50%;border:2px solid rgba(0,0,0,.22)}
+.pc.w{background:radial-gradient(circle at 35% 28%,#ffffff 0%,#efe6d2 45%,#c4b391 100%);border:2px solid #8d7c58}
+.pc.b{background:radial-gradient(circle at 35% 28%,#6a6a6a 0%,#2b2b2b 50%,#050505 100%);border:2px solid #000}
+.pc.b::after{border-color:rgba(255,255,255,.18)}
+.pc .k{position:relative;z-index:3;font-size:calc(var(--bs)/8*0.46);line-height:1;font-family:"Segoe UI Symbol","Noto Sans Symbols 2","DejaVu Sans",sans-serif}
+.pc.w .k{color:#a07410;text-shadow:0 1px 0 rgba(255,255,255,.6)} .pc.b .k{color:#ffd54f}
+.pc.must{box-shadow:0 0 0 3px rgba(255,170,0,.95),0 3px 5px rgba(0,0,0,.55)}
+.pc.pop{animation:pop .18s ease-out}
+@keyframes pop{from{transform:scale(1.2)}to{transform:scale(1)}}
+.status{width:var(--bs);min-width:260px;text-align:center;font-size:15px;font-weight:600;min-height:22px;padding:4px 0}
+.status.end{color:#ffd54f}
+.moves{width:var(--bs);min-width:260px;height:30px;overflow-x:auto;overflow-y:hidden;white-space:nowrap;background:var(--panel);border-radius:6px;padding:6px 8px;font-size:13px;color:var(--muted)}
+.moves span{margin-right:10px}.moves em{font-style:normal;color:#777;margin-right:3px}.moves b{color:var(--text);font-weight:600}
+.btns{width:var(--bs);min-width:260px;display:flex;gap:6px}
+button{font:inherit;border:0;border-radius:8px;background:var(--panel);color:var(--text);padding:10px 6px;font-size:14px;font-weight:600;cursor:pointer;flex:1}
+button:active{filter:brightness(1.3)} button:disabled{opacity:.4}
+button.pri{background:var(--accent);color:#10200a}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:10;padding:16px}
+.modal.hidden{display:none}
+.card{background:var(--panel);border-radius:12px;padding:16px;width:100%;max-width:340px;display:flex;flex-direction:column;gap:12px}
+.card h3{margin:0;font-size:17px}.card label{font-size:13px;color:var(--muted)}
+.seg{display:flex;gap:6px;margin-top:6px}
+.seg button{background:#443f39}.seg button.on{background:var(--accent);color:#10200a}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="player"><div class="avatar" id="topAv">🤖</div><div class="pinfo"><b id="topName">Bot</b><span class="cap" id="topCap"></span></div></div>
+  <div class="board" id="board"></div>
+  <div class="player"><div class="avatar" id="botAv">🙂</div><div class="pinfo"><b id="botName">Siz</b><span class="cap" id="botCap"></span></div></div>
+  <div class="status" id="status"></div>
+  <div class="moves" id="moves"></div>
+  <div class="btns">
+    <button id="bNew" class="pri">⚪ Yangi oʻyin</button>
+    <button id="bUndo">↶ Ortga</button>
+    <button id="bFlip">⇅ Aylantirish</button>
+  </div>
+</div>
+
+<div class="modal hidden" id="modalNew">
+  <div class="card">
+    <h3>Yangi oʻyin</h3>
+    <div><label>Siz qaysi tomondansiz?</label>
+      <div class="seg" id="segColor"><button data-v="w" class="on">⚪ Oq</button><button data-v="b">⚫ Qora</button><button data-v="r">🎲 Tasodifiy</button></div></div>
+    <div><label>Bot darajasi</label>
+      <div class="seg" id="segLevel"><button data-v="1">Oson</button><button data-v="2" class="on">Oʻrta</button><button data-v="3">Qiyin</button></div></div>
+    <div style="display:flex;gap:6px"><button id="nCancel">Bekor</button><button id="nStart" class="pri">Boshlash</button></div>
+  </div>
+</div>
+
+<script>
+/* ===== Rus shashkasi dvigateli =====
+   Taxta: 64 katak, a8 = 0 (tepa-chap). Qora kataklar: (qator+ustun) toq.
+   Donalar: 'w','b' — oddiy; 'W','B' — damka. Oq pastdan tepaga yuradi. */
+const D4 = [[-1,-1],[-1,1],[1,-1],[1,1]];
+const inb = (r, c) => r >= 0 && r < 8 && c >= 0 && c < 8;
+const col = p => (p === 'w' || p === 'W' ? 'w' : 'b');
+const isK = p => p === 'W' || p === 'B';
+const sqName = i => 'abcdefgh'[i & 7] + (8 - (i >> 3));
+
+function initial() {
+  const b = Array(64).fill(null);
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    if ((r + c) % 2 === 1) { if (r < 3) b[r * 8 + c] = 'b'; else if (r > 4) b[r * 8 + c] = 'w'; }
+  }
+  return { b, turn: 'w', quiet: 0 };
+}
+
+/* Urish zanjirlari. Urilgan donalar yurish tugaguncha taxtada qoladi (qayta urib boʻlmaydi, yoʻlni toʻsadi).
+   Oddiy dona oxirgi qatorga yetsa — damka boʻlib, urishni damka sifatida davom ettiradi. */
+function chains(b, pos, king, me, taken, path, caps) {
+  const res = [], lastRow = me === 'w' ? 0 : 7;
+  for (const [dr, dc] of D4) {
+    let r = (pos >> 3) + dr, c = (pos & 7) + dc;
+    if (king) { while (inb(r, c) && !b[r * 8 + c]) { r += dr; c += dc; } }
+    if (!inb(r, c) || !b[r * 8 + c]) continue;
+    const e = r * 8 + c, p = b[e];
+    if (col(p) === me || taken.includes(e)) continue;
+    const lands = [];
+    let rr = r + dr, cc = c + dc;
+    while (inb(rr, cc) && !b[rr * 8 + cc]) { lands.push(rr * 8 + cc); if (!king) break; rr += dr; cc += dc; }
+    if (!lands.length) continue;
+    const cont = [], term = [];
+    taken.push(e);
+    for (const L of lands) {
+      const nk = king || (L >> 3) === lastRow;
+      const np = path.concat(L), nc = caps.concat(e);
+      const sub = chains(b, L, nk, me, taken, np, nc);
+      if (sub.length) for (const x of sub) cont.push(x);
+      else term.push({ path: np, caps: nc, king: nk });
+    }
+    taken.pop();
+    for (const x of (cont.length ? cont : term)) res.push(x);   // davom ettirish mumkin boʻlsa — majburiy davom
+  }
+  return res;
+}
+
+function gen(s) {
+  const b = s.b, me = s.turn, caps = [], simple = [];
+  const lastRow = me === 'w' ? 0 : 7, fwd = me === 'w' ? -1 : 1;
+  for (let i = 0; i < 64; i++) {
+    const p = b[i];
+    if (!p || col(p) !== me) continue;
+    const k = isK(p), r = i >> 3, c = i & 7;
+    b[i] = null;
+    const ch = chains(b, i, k, me, [], [i], []);
+    b[i] = p;
+    for (const m of ch) { m.from = i; m.to = m.path[m.path.length - 1]; m.piece = p; caps.push(m); }
+    if (caps.length) continue;
+    if (k) {
+      for (const [dr, dc] of D4) {
+        let rr = r + dr, cc = c + dc;
+        while (inb(rr, cc) && !b[rr * 8 + cc]) {
+          simple.push({ from: i, to: rr * 8 + cc, path: [i, rr * 8 + cc], caps: [], piece: p, king: true });
+          rr += dr; cc += dc;
+        }
+      }
+    } else {
+      for (const dc of [-1, 1]) {
+        const rr = r + fwd, cc = c + dc;
+        if (inb(rr, cc) && !b[rr * 8 + cc])
+          simple.push({ from: i, to: rr * 8 + cc, path: [i, rr * 8 + cc], caps: [], piece: p, king: rr === lastRow });
+      }
+    }
+  }
+  return caps.length ? { moves: caps, capture: true } : { moves: simple, capture: false };
+}
+
+function apply(s, m) {
+  const b = s.b.slice(), me = s.turn;
+  b[m.from] = null;
+  for (const e of m.caps) b[e] = null;
+  b[m.to] = m.king ? me.toUpperCase() : me;
+  return { b, turn: me === 'w' ? 'b' : 'w', quiet: (m.caps.length || !isK(m.piece)) ? 0 : s.quiet + 1 };
+}
+
+function counts(s) {
+  const o = { w: 0, W: 0, b: 0, B: 0 };
+  for (const p of s.b) if (p) o[p]++;
+  return o;
+}
+
+/* ---------- Baholash ---------- */
+function evaluate(s) {
+  let sc = 0;
+  const b = s.b;
+  for (let i = 0; i < 64; i++) {
+    const p = b[i];
+    if (!p) continue;
+    const w = col(p) === 'w';
+    const r = w ? i >> 3 : 7 - (i >> 3), c = w ? i & 7 : 7 - (i & 7);   // oq nuqtai nazaridan
+    let v;
+    if (isK(p)) {
+      v = 330;
+      if ((i >> 3) + (i & 7) === 7) v += 12;                 // asosiy yoʻl (a1–h8)
+      else if ([5, 9].includes((i >> 3) + (i & 7))) v += 5;  // qoʻsh diagonallar
+    } else {
+      v = 100 + (7 - r) * 4;
+      if (r === 7 && (c === 2 || c === 4)) v += 8;           // orqa qatordagi qoʻriqchilar
+      if (r === 1) v += 14;                                  // damkaga bir qadam qoldi
+      if (r >= 3 && r <= 4 && c >= 2 && c <= 5) v += 4;      // markaz
+      if (c === 0 || c === 7) v -= 3;                        // chekka kataklar
+    }
+    sc += w ? v : -v;
+  }
+  return sc;
+}
+
+/* ---------- Qidiruv ---------- */
+const Z = [];
+{ let seed = 123456789; const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed; };
+  for (let i = 0; i < 64 * 4 + 1; i++) Z.push([rnd(), rnd()]); }
+const PI = { w: 0, W: 1, b: 2, B: 3 };
+function hashOf(s) {
+  let h1 = 0, h2 = 0;
+  for (let i = 0; i < 64; i++) { const p = s.b[i]; if (p) { const z = Z[i * 4 + PI[p]]; h1 ^= z[0]; h2 ^= z[1]; } }
+  if (s.turn === 'b') { h1 ^= Z[256][0]; h2 ^= Z[256][1]; }
+  return (h1 >>> 0) * 2097152 + ((h2 >>> 0) & 0x1FFFFF);
+}
+const mkey = m => m.from * 64 + m.to + m.caps.length * 4096;
+
+let TIME_SCALE = 1;
+let TT = new Map(), nodes = 0, deadline = 0, aborted = false, maxPly = 0;
+
+function orderMoves(ms, ttKey) {
+  for (const m of ms) {
+    m._o = (mkey(m) === ttKey ? 1e6 : 0) + m.caps.length * 100 + (m.king && !isK(m.piece) ? 50 : 0) +
+           (isK(m.piece) ? 0 : 5 * (m.piece === 'w' ? 7 - (m.to >> 3) : (m.to >> 3)) / 7);
+  }
+  ms.sort((a, b) => b._o - a._o);
+}
+
+function search(s, depth, alpha, beta, ply) {
+  if ((++nodes & 2047) === 0 && Date.now() > deadline) aborted = true;
+  if (aborted) return 0;
+  const g = gen(s);
+  if (!g.moves.length) return -30000 + ply;
+  if (s.quiet >= 30) return 0;
+  if (depth <= 0 && (!g.capture || ply >= maxPly)) {
+    const e = evaluate(s);
+    return s.turn === 'w' ? e : -e;
+  }
+  const key = hashOf(s);
+  const ent = TT.get(key);
+  let ttKey = -1;
+  if (ent) {
+    ttKey = ent.k;
+    if (ent.d >= depth && depth > 0) {
+      if (ent.f === 0) return ent.v;
+      if (ent.f === 1 && ent.v >= beta) return ent.v;
+      if (ent.f === 2 && ent.v <= alpha) return ent.v;
+    }
+  }
+  const ms = g.moves;
+  orderMoves(ms, ttKey);
+  const a0 = alpha;
+  let best = -Infinity, bk = -1;
+  for (const m of ms) {
+    const v = -search(apply(s, m), depth - 1, -beta, -alpha, ply + 1);
+    if (aborted) return 0;
+    if (v > best) { best = v; bk = mkey(m); }
+    if (best > alpha) alpha = best;
+    if (alpha >= beta) break;
+  }
+  if (TT.size > 400000) TT.clear();
+  TT.set(key, { d: depth, v: best, f: best <= a0 ? 2 : best >= beta ? 1 : 0, k: bk });
+  return best;
+}
+
+/* lv: 1 — oson, 2 — oʻrta, 3 — qiyin (vaqt boʻyicha chuqurlashtirib qidiradi) */
+function pickMove(s, lv) {
+  const g = gen(s), ms = g.moves.slice();
+  if (ms.length <= 1) return ms[0] || null;
+  TT = new Map();
+  const cfg = lv === 1 ? { depth: 2, noise: 45, ms: 0 } : lv === 2 ? { depth: 5, noise: 6, ms: 0 } : { depth: 40, noise: 0, ms: 2800 };
+  let bestMove = ms[Math.floor(Math.random() * ms.length)];
+  aborted = false; nodes = 0;
+  deadline = Date.now() + (cfg.ms ? cfg.ms * TIME_SCALE : 1e9);
+  const rootKey = hashOf(s);
+  for (let d = 1; d <= cfg.depth; d++) {
+    maxPly = d + 12;
+    const prev = TT.get(rootKey);
+    orderMoves(ms, prev ? prev.k : -1);
+    let alpha = -Infinity, iterBest = null, iterV = -Infinity;
+    for (const m of ms) {
+      const n = apply(s, m);
+      let v;
+      if (cfg.noise) v = -search(n, d - 1, -Infinity, Infinity, 1) + Math.random() * cfg.noise;
+      else v = -search(n, d - 1, -Infinity, -alpha, 1);
+      if (aborted) break;
+      if (v > iterV) { iterV = v; iterBest = m; }
+      if (!cfg.noise && v > alpha) alpha = v;
+    }
+    if (aborted) break;
+    bestMove = iterBest;
+    TT.set(rootKey, { d, v: iterV, f: 0, k: mkey(iterBest) });
+    if (Math.abs(iterV) > 29000) break;      // aniq gʻalaba/magʻlubiyat topildi
+  }
+  return bestMove;
+}
+
+
+/* ---------- Interfeys ---------- */
+const LEVELS = { 1: 'Oson', 2: 'Oʻrta', 3: 'Qiyin' };
+const $ = id => document.getElementById(id);
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) { try { tg.ready(); tg.expand(); tg.setHeaderColor('#262421'); tg.setBackgroundColor('#262421'); } catch (e) {} }
+const hap = () => { try { tg && tg.HapticFeedback.impactOccurred('light'); } catch (e) {} };
+
+let st, hist, keys, moves, mustCap = false, human = 'w', level = 2, sel = null, pre = [], last = null;
+let over = false, result = '', thinking = false, flipped = false, gid = 0;
+let pickColor = 'w', pickLevel = 2;
+
+function newGame(color, lv) {
+  gid++;
+  human = color; level = lv; flipped = human === 'b';
+  st = initial(); hist = []; keys = [hashOf(st)];
+  last = null; sel = null; pre = []; thinking = false;
+  afterChange();
+  if (human === 'b') aiMove();
+}
+
+function afterChange() {
+  const g = gen(st);
+  moves = g.moves; mustCap = g.capture;
+  over = false; result = '';
+  if (!moves.length) {
+    over = true;
+    result = st.turn === human ? 'Siz yutqazdingiz. Bot gʻalaba qozondi 🤖' : 'Tabriklaymiz, siz yutdingiz! 🏆';
+  } else if (keys.filter(k => k === keys[keys.length - 1]).length >= 3) { over = true; result = 'Pozitsiya 3 marta takrorlandi — durang 🤝'; }
+  else if (st.quiet >= 30) { over = true; result = '15 yurish davomida oʻzgarish yoʻq — durang 🤝'; }
+  render();
+}
+
+const fmt = m => m.path.map(sqName).join(m.caps.length ? ':' : '-');
+
+function doMove(m) {
+  hist.push({ before: st, m, text: fmt(m) });
+  st = apply(st, m);
+  keys.push(hashOf(st));
+  last = m; sel = null; pre = [];
+  hap();
+  afterChange();
+  if (!over && st.turn !== human) aiMove();
+}
+
+function aiMove() {
+  if (over) return;
+  thinking = true; render();
+  const id = gid;
+  setTimeout(() => {
+    if (id !== gid) return;
+    const m = pickMove(st, level);
+    thinking = false;
+    if (m) doMove(m); else render();
+  }, 80);
+}
+
+const cands = () => moves.filter(m => m.from === sel && pre.every((x, i) => m.path[i + 1] === x));
+function hint() {                       // belgilanadigan kataklar
+  const cs = cands(), finals = cs.map(m => m.to);
+  const uniq = new Set(finals).size === finals.length;
+  return { uniq, cs, targets: uniq ? finals : cs.map(m => m.path[pre.length + 1]).filter(x => x !== undefined) };
+}
+
+function onSq(sq) {
+  if (over || thinking || st.turn !== human) return;
+  if (sel !== null) {
+    const h = hint();
+    if (h.uniq) { const m = h.cs.find(x => x.to === sq); if (m) return doMove(m); }
+    else {
+      const nx = h.cs.filter(m => m.path[pre.length + 1] === sq);
+      if (nx.length) {
+        pre.push(sq);
+        const c2 = cands();
+        if (c2.length === 1 && c2[0].path.length === pre.length + 1) return doMove(c2[0]);
+        return render();
+      }
+    }
+  }
+  const p = st.b[sq];
+  if (p && col(p) === human && moves.some(m => m.from === sq) && sq !== sel) { sel = sq; pre = []; }
+  else { sel = null; pre = []; }
+  render();
+}
+
+function undo() {
+  if (thinking || !hist.length) return;
+  gid++;
+  do { const h = hist.pop(); st = h.before; keys.pop(); } while (st.turn !== human && hist.length);
+  last = hist.length ? hist[hist.length - 1].m : null;
+  sel = null; pre = [];
+  afterChange();
+  if (st.turn !== human) aiMove();
+}
+
+/* ---------- Chizish ---------- */
+function render() {
+  const b = $('board'); let html = '';
+  const h = sel !== null ? hint() : { targets: [] };
+  const tset = new Set(h.targets), pset = new Set(pre);
+  const canMove = new Set(); if (mustCap && st.turn === human && !over) moves.forEach(m => canMove.add(m.from));
+  for (let d = 0; d < 64; d++) {
+    const r = d >> 3, c = d & 7;
+    const sq = flipped ? (7 - r) * 8 + (7 - c) : r * 8 + c;
+    const dark = (((sq >> 3) + (sq & 7)) % 2) === 1;
+    let cls = 'sq ' + (dark ? 'd' : 'l');
+    if (last && (sq === last.from || sq === last.to || last.caps.includes(sq))) cls += ' last';
+    if (sq === sel) cls += ' sel'; else if (pset.has(sq)) cls += ' path';
+    let inner = '';
+    if (r === 7) inner += `<span class="co">${'abcdefgh'[sq & 7]}</span>`;
+    if (c === 0) inner += `<span class="ro">${8 - (sq >> 3)}</span>`;
+    const p = st.b[sq];
+    if (p) {
+      const pop = last && sq === last.to ? ' pop' : '';
+      const must = canMove.has(sq) && sel === null ? ' must' : '';
+      inner += `<span class="pc ${col(p)}${pop}${must}">${isK(p) ? '<span class="k">♛\uFE0E</span>' : ''}</span>`;
+    }
+    if (tset.has(sq)) inner += '<span class="dot"></span>';
+    html += `<div class="${cls}" data-sq="${sq}">${inner}</div>`;
+  }
+  b.innerHTML = html;
+
+  const cnt = counts(st);
+  const bottom = flipped ? 'b' : 'w', top = flipped ? 'w' : 'b';
+  const fill = (side, capId, nameId, avId) => {
+    const isMe = side === human;
+    $(nameId).textContent = (isMe ? 'Siz' : 'Bot (' + LEVELS[level] + ')') + (side === 'w' ? ' · Oq' : ' · Qora');
+    $(avId).textContent = isMe ? '🙂' : '🤖';
+    const men = cnt[side], kings = cnt[side.toUpperCase()];
+    $(capId).textContent = `Donalar: ${men + kings}` + (kings ? ` (shundan ${kings} damka)` : '');
+  };
+  fill(top, 'topCap', 'topName', 'topAv');
+  fill(bottom, 'botCap', 'botName', 'botAv');
+
+  const s = $('status');
+  if (over) { s.textContent = result; s.className = 'status end'; }
+  else {
+    s.className = 'status';
+    s.textContent = thinking ? 'Bot oʻylayapti…' :
+      (st.turn === human ? (mustCap ? 'Majburiy urish! Sariq halqali donadan yuring' : 'Sizning yurishingiz') : 'Bot yurishi');
+  }
+
+  let mv = '';
+  for (let i = 0; i < hist.length; i += 2) {
+    mv += `<span><em>${i / 2 + 1}.</em><b>${hist[i].text}</b>${hist[i + 1] ? ' ' + hist[i + 1].text : ''}</span>`;
+  }
+  const mm = $('moves'); mm.innerHTML = mv || '<span>Yurishlar shu yerda koʻrinadi</span>'; mm.scrollLeft = mm.scrollWidth;
+  $('bUndo').disabled = thinking || !hist.length;
+}
+
+/* ---------- Hodisalar ---------- */
+$('board').addEventListener('click', e => { const el = e.target.closest('.sq'); if (el) onSq(+el.dataset.sq); });
+$('bFlip').onclick = () => { flipped = !flipped; render(); };
+$('bUndo').onclick = undo;
+$('bNew').onclick = () => $('modalNew').classList.remove('hidden');
+$('nCancel').onclick = () => $('modalNew').classList.add('hidden');
+$('nStart').onclick = () => {
+  $('modalNew').classList.add('hidden');
+  const color = pickColor === 'r' ? (Math.random() < 0.5 ? 'w' : 'b') : pickColor;
+  newGame(color, pickLevel);
+};
+function seg(id, cb) {
+  $(id).addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    [...$(id).children].forEach(x => x.classList.toggle('on', x === b));
+    cb(b.dataset.v);
+  });
+}
+seg('segColor', v => { pickColor = v; });
+seg('segLevel', v => { pickLevel = +v; });
+
+newGame('w', 2);
+</script>
+</body>
+</html>
